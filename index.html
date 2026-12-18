@@ -443,8 +443,11 @@ textarea{resize:vertical;min-height:88px;line-height:1.6;}
         <div class="page-header">
           <div><div class="page-title">事件列表</div><div class="page-sub">所有事件記錄查詢與管理</div></div>
           <div class="header-actions">
+            <button class="btn btn-primary btn-sm" onclick="document.getElementById('inc-file').click()">▲ 匯入事件</button>
+            <button class="btn btn-secondary btn-sm" onclick="downloadIncTemplate()">⬇ 事件匯入範本</button>
             <button class="btn btn-green btn-sm" onclick="exportIncidents()">▼ 匯出 Excel</button>
             <button class="btn btn-secondary btn-sm" onclick="printIncidents()">列印</button>
+            <input type="file" id="inc-file" accept=".csv,.xlsx,.xls" style="display:none" onchange="handleIncFile(event)">
           </div>
         </div>
         <div class="card" style="padding:14px 16px">
@@ -593,6 +596,18 @@ textarea{resize:vertical;min-height:88px;line-height:1.6;}
       <button class="btn btn-secondary" onclick="closeModal('report-modal')">取消</button>
       <button class="btn btn-primary" onclick="saveReportLink()">儲存</button>
     </div>
+  </div>
+</div>
+
+<!-- Modal: 事件匯入結果 -->
+<div class="modal-overlay" id="incimp-modal">
+  <div class="modal" style="max-width:640px">
+    <div class="modal-header">
+      <div class="modal-title">事件匯入結果</div>
+      <button class="modal-close" onclick="closeModal('incimp-modal')"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+    </div>
+    <div class="modal-body" id="incimp-body"></div>
+    <div class="modal-footer"><button class="btn btn-primary" onclick="closeModal('incimp-modal')">關閉</button></div>
   </div>
 </div>
 
@@ -1015,6 +1030,117 @@ function downloadTemplate(){
   var ws=XLSX.utils.aoa_to_sheet(data);
   ws['!cols']=[{wch:22},{wch:14},{wch:20},{wch:20},{wch:28},{wch:16},{wch:14},{wch:22}];
   XLSX.utils.book_append_sheet(wb,ws,'設備清單');XLSX.writeFile(wb,'設備清單匯入範本.xlsx');
+}
+
+
+/* ── 事件匯入 ── */
+var INC_HEAD=['發現日期','設備類型','廠牌型號','檢查室','問題類型','嚴重程度','狀態','問題描述','報修日期','報修時間','到場維修日期','到場維修時間','處理方式','改善結果','學習事項','結案日期'];
+function pad2(n){return(n<10?'0':'')+n;}
+function impDate(v){
+  if(v===''||v==null)return'';
+  if(v instanceof Date){if(isNaN(v.getTime()))return'';var d=new Date(v.getTime()+30000);return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate());}
+  var t=String(v).trim();if(!t)return'';
+  if(/^\d{5}$/.test(t)){var d2=new Date(Date.UTC(1900,0,1)+(parseInt(t)-2)*86400000);return d2.getUTCFullYear()+'-'+pad2(d2.getUTCMonth()+1)+'-'+pad2(d2.getUTCDate());}
+  var m=t.match(/^(\d{4})[-\/.年](\d{1,2})[-\/.月](\d{1,2})/);
+  if(m)return m[1]+'-'+pad2(+m[2])+'-'+pad2(+m[3]);
+  m=t.match(/^(\d{2,3})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);/* 民國年 */
+  if(m&&+m[1]<200)return(+m[1]+1911)+'-'+pad2(+m[2])+'-'+pad2(+m[3]);
+  m=t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);/* M/D/YY (Excel 顯示) */
+  if(m){var y=+m[3];if(y<100)y+=2000;return y+'-'+pad2(+m[1])+'-'+pad2(+m[2]);}
+  return null;
+}
+function impTime(v){
+  if(v===''||v==null)return'';
+  if(v instanceof Date){if(isNaN(v.getTime()))return'';var d=new Date(v.getTime()+30000);return pad2(d.getHours())+':'+pad2(d.getMinutes());}
+  if(typeof v==='number'){if(v>=0&&v<1){var mins=Math.round(v*1440);return pad2(Math.floor(mins/60)%24)+':'+pad2(mins%60);}return null;}
+  var t=String(v).trim();if(!t)return'';
+  var m=t.match(/(\d{1,2}):(\d{2})/);
+  if(m&&+m[1]<24&&+m[2]<60)return pad2(+m[1])+':'+m[2];
+  return null;
+}
+function normKey(x){return String(x==null?'':x).replace(/\s+/g,'').toLowerCase();}
+function legacyEnum(v,list,def){
+  var t=String(v==null?'':v).trim();if(!t)return def;
+  for(var i=0;i<list.length;i++){if(t===list[i]||t.indexOf(list[i])===0)return list[i];}
+  return null;
+}
+var ENUM_TYPE=['故障','假影','劑量異常','影像品質','機械問題','軟體問題','其他'];
+var ENUM_SEV=['暫停使用','限制使用','持續監測'];
+var ENUM_STATUS=['處理中','已改善','持續監測','結案'];
+function handleIncFile(e){var f=e.target.files[0];e.target.value='';if(f)processIncFile(f);}
+function processIncFile(file){
+  var reader=new FileReader();
+  reader.onload=function(ev){
+    try{
+      var wb=XLSX.read(new Uint8Array(ev.target.result),{type:'array',cellDates:true});
+      var rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:'',raw:true});
+      showIncImportResult(importIncidentRows(rows));
+    }catch(err){showToast('匯入失敗：'+err.message,'error');}
+  };
+  reader.readAsArrayBuffer(file);
+}
+/* 回傳 {added,dups,problems:[],rows} ；不碰 DOM，方便測試 */
+function importIncidentRows(rows,opts){
+  var devs=getDevices(),incs=getIncidents(),added=0,dups=0,problems=[],hi=-1;
+  for(var k=0;k<Math.min(rows.length,5);k++){if(String(rows[k][0]||'').trim()==='發現日期'){hi=k;break;}}
+  var col={};
+  if(hi>-1){rows[hi].forEach(function(h,ci){col[String(h).trim()]=ci;});}
+  else{INC_HEAD.forEach(function(h,ci){col[h]=ci;});}
+  function g(r,n){var i=col[n];return i==null?'':r[i];}
+  var seen={};incs.forEach(function(i){seen[i.deviceId+'|'+i.date+'|'+normKey(i.desc)]=1;});
+  for(var i=hi+1;i<rows.length;i++){
+    var r=rows[i],line=i+1;
+    if(!r||r.every(function(c){return String(c==null?'':c).trim()==='';}))continue;
+    var dateRaw=g(r,'發現日期'),descTxt=String(g(r,'問題描述')||'').trim();
+    if(String(dateRaw).length>25&&!descTxt)continue;/* 說明列 */
+    var dateV=impDate(dateRaw);
+    if(dateV===''||dateV===null){problems.push('第 '+line+' 列：發現日期無法辨識（'+dateRaw+'）');continue;}
+    if(!descTxt){problems.push('第 '+line+' 列：問題描述為空');continue;}
+    var type=String(g(r,'設備類型')||'').trim(),bm=normKey(g(r,'廠牌型號')),room=String(g(r,'檢查室')||'').trim();
+    var sn=String(g(r,'序號')||'').trim();
+    var cand=devs.filter(function(d){
+      if(type&&d.type!==type)return false;
+      if(bm&&normKey(d.brand+d.model)!==bm&&normKey(d.model)!==bm)return false;
+      if(sn&&d.serial!==sn)return false;
+      return true;});
+    if(cand.length>1&&room){var c2=cand.filter(function(d){return(d.room||'')===room;});if(c2.length)cand=c2;}
+    if(cand.length===0){problems.push('第 '+line+' 列：找不到設備（'+type+' '+String(g(r,'廠牌型號')||'')+' '+room+'），請先到設備管理新增');continue;}
+    if(cand.length>1){problems.push('第 '+line+' 列：符合多台設備（'+type+' '+String(g(r,'廠牌型號')||'')+'），請在檢查室欄位填寫以區分');continue;}
+    var it=legacyEnum(g(r,'問題類型'),ENUM_TYPE,'其他'),sv=legacyEnum(g(r,'嚴重程度'),ENUM_SEV,'持續監測'),st=legacyEnum(g(r,'狀態'),ENUM_STATUS,'處理中');
+    if(it===null){problems.push('第 '+line+' 列：問題類型「'+g(r,'問題類型')+'」不在選項內，已改為「其他」');it='其他';}
+    if(sv===null){problems.push('第 '+line+' 列：嚴重程度「'+g(r,'嚴重程度')+'」不在選項內，已改為「持續監測」');sv='持續監測';}
+    if(st===null){problems.push('第 '+line+' 列：狀態「'+g(r,'狀態')+'」不在選項內，已改為「處理中」');st='處理中';}
+    var cd=impDate(g(r,'報修日期')),vd=impDate(g(r,'到場維修日期')),xd=impDate(g(r,'結案日期')),ct=impTime(g(r,'報修時間')),vt=impTime(g(r,'到場維修時間'));
+    [['報修日期',cd],['到場維修日期',vd],['結案日期',xd],['報修時間',ct],['到場維修時間',vt]].forEach(function(p){if(p[1]===null)problems.push('第 '+line+' 列：'+p[0]+'格式無法辨識，已留空');});
+    var key=cand[0].id+'|'+dateV+'|'+normKey(descTxt);
+    if(seen[key]){dups++;continue;}
+    seen[key]=1;
+    incs.push({id:uid(),deviceId:cand[0].id,date:dateV,type:it,severity:sv,status:st,desc:descTxt,
+      contactDate:cd||'',contactTime:ct||'',vendorDate:vd||'',vendorTime:vt||'',
+      treatment:String(g(r,'處理方式')||'').trim(),result:String(g(r,'改善結果')||'').trim(),
+      closeDate:xd||'',lesson:String(g(r,'學習事項')||'').trim(),links:[],updatedAt:new Date().toISOString()});
+    added++;
+  }
+  if(added)saveIncidents(incs);
+  return{added:added,dups:dups,problems:problems};
+}
+function showIncImportResult(res){
+  var h='<div style="font-size:15px;line-height:1.9"><b style="color:var(--primary-dark,#1a7f7a)">成功匯入 '+res.added+' 筆</b>'+(res.dups?'　略過重複 '+res.dups+' 筆':'')+'　需處理 '+res.problems.length+' 筆</div>';
+  if(res.problems.length)h+='<div style="margin-top:10px;max-height:280px;overflow:auto;font-size:14px;line-height:1.8;background:#fbf3ea;border-radius:8px;padding:10px 14px">'+res.problems.map(function(x){return'• '+esc(x);}).join('<br>')+'</div>';
+  document.getElementById('incimp-body').innerHTML=h;
+  document.getElementById('incimp-modal').classList.add('open');
+  try{renderIncidentList();renderDashboard();}catch(e){}
+}
+function downloadIncTemplate(){
+  var wb=XLSX.utils.book_new();
+  var devs=getDevices(),d0=devs[0]||{type:'CT',brand:'GE',model:'Revolution EVO',room:'急診CT室'};
+  var data=[INC_HEAD,
+    ['2026/04/24',d0.type,d0.brand+' '+d0.model,d0.room||'','假影','持續監測','處理中','（範例，請刪除）影像出現環狀假影','2026/04/24','09:30','2026/04/26','14:00','廠商更換探測器並校正','假影消失','需定期做空氣校正','']];
+  var ws=XLSX.utils.aoa_to_sheet(data);ws['!cols']=INC_HEAD.map(function(h){return{wch:h.indexOf('描述')>-1||h.indexOf('處理')>-1||h.indexOf('結果')>-1||h.indexOf('學習')>-1?28:14};});
+  XLSX.utils.book_append_sheet(wb,ws,'事件記錄');
+  var guide=[['欄位','說明'],['發現日期、問題描述','必填'],['設備類型 + 廠牌型號（+ 檢查室）','需與「設備管理」內的設備相符，才能對應到設備；同型號多台請填檢查室'],['問題類型','故障/假影/劑量異常/影像品質/機械問題/軟體問題/其他'],['嚴重程度','暫停使用/限制使用/持續監測'],['狀態','處理中/已改善/持續監測/結案'],['日期','YYYY/MM/DD'],['時間','HH:MM（24 小時制）'],['範例列','請刪除後再匯入（或保留，重複的會被略過）']];
+  var ws2=XLSX.utils.aoa_to_sheet(guide);ws2['!cols']=[{wch:34},{wch:70}];XLSX.utils.book_append_sheet(wb,ws2,'填寫說明');
+  XLSX.writeFile(wb,'事件匯入範本.xlsx');
 }
 
 /* ── Export ── */
